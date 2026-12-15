@@ -109,7 +109,7 @@ impl LanMouseListener {
             ..Default::default()
         };
 
-        let listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
+        let mut listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
         let mut listener = listen(listen_addr, cfg.clone()).await?;
 
         let conns: Rc<AsyncMutex<Vec<(SocketAddr, ArcConn)>>> =
@@ -121,10 +121,26 @@ impl LanMouseListener {
             let connection_attempts = connection_attempts.clone();
             spawn_local(async move {
                 loop {
-                    let sleep = tokio::time::sleep(Duration::from_secs(2));
+                    let sleep = tokio::time::sleep(Duration::from_secs(5));
                     tokio::select! {
                         /* workaround for https://github.com/webrtc-rs/webrtc/issues/614 */
-                        _ = sleep => continue,
+                        _ = sleep => {
+                            log::warn!("DTLS listener stalled, re-creating listener on {listen_addr}");
+                            let _ = listener.close().await;
+                            loop {
+                                match listen(listen_addr, cfg.clone()).await {
+                                    Ok(new_listener) => {
+                                        listener = new_listener;
+                                        log::info!("DTLS listener re-created on {listen_addr}");
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        log::error!("failed to re-create DTLS listener on {listen_addr}: {e}");
+                                        tokio::time::sleep(Duration::from_secs(1)).await;
+                                    }
+                                }
+                            }
+                        },
                         c = listener.accept() => match c {
                             Ok((conn, addr)) => {
                                 log::info!("dtls client connected, ip: {addr}");
@@ -158,11 +174,12 @@ impl LanMouseListener {
                         },
                         port = request_port_change_rx.recv() => {
                             let port = port.expect("channel closed");
-                            let listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
-                            match listen(listen_addr, cfg.clone()).await {
+                            let new_listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
+                            match listen(new_listen_addr, cfg.clone()).await {
                                 Ok(new_listener) => {
                                     let _ = listener.close().await;
                                     listener = new_listener;
+                                    listen_addr = new_listen_addr;
                                     port_changed_tx.send(Ok(port)).expect("channel closed");
                                 }
                                 Err(e) => {
